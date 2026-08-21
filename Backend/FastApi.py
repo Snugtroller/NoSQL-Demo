@@ -395,6 +395,75 @@ Return the SQL query now.
             f"SQL generation failed: {str(e)}"
         )
 
+# ============================================================
+# Validator
+# ============================================================
+
+
+def repair_sql(
+    question: str,
+    sql: str,
+    error: str,
+    schema: dict
+):
+
+    prompt = f"""
+You are an SQL repair system.
+
+The user asked:
+
+{question}
+
+The generated SQL was:
+
+{sql}
+
+The SQL validator rejected it with this error:
+
+{error}
+
+DATABASE SCHEMA:
+
+{schema}
+
+Your task is to correct the SQL.
+
+RULES:
+
+1. Return ONLY the corrected PostgreSQL SELECT query.
+2. Only use tables and columns present in the schema.
+3. Never invent tables or columns.
+4. Only generate SELECT queries.
+5. Do not generate INSERT, UPDATE, DELETE, DROP,
+   ALTER or TRUNCATE.
+6. Do not include markdown.
+7. Do not explain your answer.
+
+Return the corrected SQL.
+"""
+
+    response = client.responses.create(
+        model="openai/gpt-oss-20b",
+        input=prompt
+    )
+
+    repaired_sql = response.output_text.strip()
+
+    if not repaired_sql:
+        raise ValueError(
+            "The SQL repair model returned an empty response."
+        )
+
+    if repaired_sql.startswith("```sql"):
+        repaired_sql = repaired_sql[6:]
+
+    elif repaired_sql.startswith("```"):
+        repaired_sql = repaired_sql[3:]
+
+    if repaired_sql.endswith("```"):
+        repaired_sql = repaired_sql[:-3]
+
+    return repaired_sql.strip()
 
 # ============================================================
 # ROOT ENDPOINT
@@ -662,53 +731,69 @@ def validate_sql_against_schema(sql: str, schema: dict):
 @app.post("/query")
 def query_database(request: QueryRequest):
 
+    MAX_RETRIES = 2
+
     try:
 
-        # ----------------------------------------------------
-        # 1. Generate SQL
-        # ----------------------------------------------------
+        schema = postgres.get_schema()
+
+        # ------------------------------------------
+        # First SQL generation
+        # ------------------------------------------
 
         sql_query = generate_sql_from_question(
             request.question
         )
 
-        # ----------------------------------------------------
-        # 2. Validate SQL
-        # ----------------------------------------------------
+        # ------------------------------------------
+        # Validation / repair loop
+        # ------------------------------------------
 
-        schema = postgres.get_schema()
+        for attempt in range(MAX_RETRIES + 1):
 
-        is_valid, error = validate_sql_against_schema(
-            sql_query,
-            schema
-        )
-        if not is_valid:
-
-            raise HTTPException(
-                status_code=400,
-                detail=error
+            is_valid, error = validate_sql_against_schema(
+                sql_query,
+                schema
             )
 
-        # ----------------------------------------------------
-        # 3. Execute SQL
-        # ----------------------------------------------------
+            # --------------------------------------
+            # Valid → execute
+            # --------------------------------------
 
-        results = postgres.execute_query(
-            sql_query
-        )
+            if is_valid:
 
-        # ----------------------------------------------------
-        # 4. Return response
-        # ----------------------------------------------------
+                results = postgres.execute_query(
+                    sql_query
+                )
 
-        return {
-            "status": "success",
-            "sql": sql_query,
-            "data": results
-        }
+                return {
+                    "status": "success",
+                    "sql": sql_query,
+                    "data": results,
+                    "attempts": attempt + 1
+                }
 
-    except HTTPException:
-        raise
+            # --------------------------------------
+            # Invalid → repair
+            # --------------------------------------
+
+            if attempt < MAX_RETRIES:
+
+                sql_query = repair_sql(
+                    request.question,
+                    sql_query,
+                    error,
+                    schema
+                )
+
+            else:
+
+                return {
+                    "status": "error",
+                    "sql": sql_query,
+                    "error": error,
+                    "attempts": attempt + 1
+                }
 
     except Exception as e:
 
