@@ -1,10 +1,12 @@
 import os
+from typing import Any, Dict, List, TypedDict
 
 from fastapi import FastAPI, HTTPException
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
 from openai import OpenAI
+from langgraph.graph import StateGraph, START, END
 
 import psycopg
 import sqlglot
@@ -291,14 +293,11 @@ def validate_sql(sql: str):
 # GENERATE SQL USING GROQ
 # ============================================================
 
-def generate_sql_from_question(question: str):
-
-    # Get the REAL database schema
-    schema = postgres.get_schema()
-
-    # Get actual foreign-key relationships
-    relationships = postgres.get_relationships()
-
+def generate_sql_from_context(
+    question: str,
+    schema: dict,
+    relationships: list
+):
     prompt = f"""
 You are an SQL query generator.
 
@@ -394,6 +393,21 @@ Return the SQL query now.
         raise RuntimeError(
             f"SQL generation failed: {str(e)}"
         )
+
+
+def generate_sql_from_question(question: str):
+
+    # Get the REAL database schema
+    schema = postgres.get_schema()
+
+    # Get actual foreign-key relationships
+    relationships = postgres.get_relationships()
+
+    return generate_sql_from_context(
+        question=question,
+        schema=schema,
+        relationships=relationships
+    )
 
 # ============================================================
 # Validator
@@ -725,75 +739,199 @@ def validate_sql_against_schema(sql: str, schema: dict):
 
 
 # ============================================================
+# LANGGRAPH WORKFLOW STATE
+# ============================================================
+
+class DatabaseState(TypedDict):
+    question: str
+    schema: Dict[str, Any]
+    relationships: List[Dict[str, str]]
+    sql: str
+    validation_error: str
+    is_valid: bool
+    results: List[Dict[str, Any]]
+    attempts: int
+
+
+# ============================================================
+# LANGGRAPH NODES
+# ============================================================
+
+def get_schema_node(state: DatabaseState):
+    schema = postgres.get_schema()
+    relationships = postgres.get_relationships()
+
+    return {
+        "schema": schema,
+        "relationships": relationships
+    }
+
+
+def generate_sql_node(state: DatabaseState):
+    sql_query = generate_sql_from_context(
+        question=state["question"],
+        schema=state["schema"],
+        relationships=state["relationships"]
+    )
+
+    return {
+        "sql": sql_query,
+        "attempts": state.get("attempts", 0)
+    }
+
+
+def validate_sql_node(state: DatabaseState):
+    is_valid, error = validate_sql_against_schema(
+        state["sql"],
+        state["schema"]
+    )
+
+    return {
+        "is_valid": is_valid,
+        "validation_error": error
+    }
+
+
+def validation_router(state: DatabaseState):
+    if state["is_valid"]:
+        return "execute"
+
+    if state.get("attempts", 0) >= 2:
+        return "end"
+
+    return "repair"
+
+
+def repair_sql_node(state: DatabaseState):
+    repaired_sql = repair_sql(
+        question=state["question"],
+        sql=state["sql"],
+        error=state["validation_error"],
+        schema=state["schema"]
+    )
+
+    return {
+        "sql": repaired_sql,
+        "attempts": state.get("attempts", 0) + 1
+    }
+
+
+def execute_sql_node(state: DatabaseState):
+    results = postgres.execute_query(
+        state["sql"]
+    )
+
+    return {
+        "results": results
+    }
+
+
+# ============================================================
+# BUILD LANGGRAPH WORKFLOW
+# ============================================================
+
+builder = StateGraph(DatabaseState)
+
+builder.add_node(
+    "get_schema",
+    get_schema_node
+)
+
+builder.add_node(
+    "generate_sql",
+    generate_sql_node
+)
+
+builder.add_node(
+    "validate_sql",
+    validate_sql_node
+)
+
+builder.add_node(
+    "repair_sql",
+    repair_sql_node
+)
+
+builder.add_node(
+    "execute_sql",
+    execute_sql_node
+)
+
+builder.add_edge(
+    START,
+    "get_schema"
+)
+
+builder.add_edge(
+    "get_schema",
+    "generate_sql"
+)
+
+builder.add_edge(
+    "generate_sql",
+    "validate_sql"
+)
+
+builder.add_conditional_edges(
+    "validate_sql",
+    validation_router,
+    {
+        "execute": "execute_sql",
+        "repair": "repair_sql",
+        "end": END
+    }
+)
+
+builder.add_edge(
+    "repair_sql",
+    "validate_sql"
+)
+
+builder.add_edge(
+    "execute_sql",
+    END
+)
+
+graph = builder.compile()
+
+
+# ============================================================
 # FULL AI DATABASE QUERY
 # ============================================================
 
 @app.post("/query")
 def query_database(request: QueryRequest):
 
-    MAX_RETRIES = 2
-
     try:
+        initial_state: DatabaseState = {
+            "question": request.question,
+            "schema": {},
+            "relationships": [],
+            "sql": "",
+            "validation_error": "",
+            "is_valid": False,
+            "results": [],
+            "attempts": 0
+        }
 
-        schema = postgres.get_schema()
-
-        # ------------------------------------------
-        # First SQL generation
-        # ------------------------------------------
-
-        sql_query = generate_sql_from_question(
-            request.question
+        final_state = graph.invoke(
+            initial_state
         )
 
-        # ------------------------------------------
-        # Validation / repair loop
-        # ------------------------------------------
+        if not final_state["is_valid"]:
+            return {
+                "status": "error",
+                "sql": final_state["sql"],
+                "error": final_state["validation_error"],
+                "attempts": final_state["attempts"]
+            }
 
-        for attempt in range(MAX_RETRIES + 1):
-
-            is_valid, error = validate_sql_against_schema(
-                sql_query,
-                schema
-            )
-
-            # --------------------------------------
-            # Valid → execute
-            # --------------------------------------
-
-            if is_valid:
-
-                results = postgres.execute_query(
-                    sql_query
-                )
-
-                return {
-                    "status": "success",
-                    "sql": sql_query,
-                    "data": results,
-                    "attempts": attempt + 1
-                }
-
-            # --------------------------------------
-            # Invalid → repair
-            # --------------------------------------
-
-            if attempt < MAX_RETRIES:
-
-                sql_query = repair_sql(
-                    request.question,
-                    sql_query,
-                    error,
-                    schema
-                )
-
-            else:
-
-                return {
-                    "status": "error",
-                    "sql": sql_query,
-                    "error": error,
-                    "attempts": attempt + 1
-                }
+        return {
+            "status": "success",
+            "sql": final_state["sql"],
+            "data": final_state["results"],
+            "attempts": final_state["attempts"]
+        }
 
     except Exception as e:
 
