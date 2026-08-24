@@ -1,0 +1,8 @@
+fastapi
+langgraph
+openai
+psycopg
+pydantic
+python-dotenv
+sqlglot
+uvicorn
